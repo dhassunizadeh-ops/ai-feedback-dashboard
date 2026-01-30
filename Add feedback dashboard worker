@@ -1,0 +1,246 @@
+worker.js
+function html(body) {
+  return new Response(body, {
+    headers: { "Content-Type": "text/html; charset=utf-8" },
+  });
+}
+
+function json(obj, status = 200) {
+  return new Response(JSON.stringify(obj), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+const ALLOWED_SOURCES = new Set(["github", "discord", "support", "email", "twitter"]);
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+
+    // 1) Home page
+    if (url.pathname === "/" && request.method === "GET") {
+      return html(`<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Feedback Inbox</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 720px; margin: 40px auto; padding: 0 16px; }
+    label { display:block; margin: 12px 0 6px; font-weight: 600; }
+    select, textarea, button { width: 100%; font-size: 16px; }
+    textarea { min-height: 120px; }
+    button { margin-top: 12px; padding: 10px; }
+    .ok, .err { margin-top: 12px; padding: 10px; display:none; }
+    .ok { background:#eef9ee; border:1px solid #bfe6bf; }
+    .err { background:#fff0f0; border:1px solid #f2bcbc; white-space:pre-wrap; }
+  </style>
+</head>
+<body>
+  <h1>Feedback Inbox</h1>
+
+  <form id="f">
+    <label>Source</label>
+    <select id="source">
+      <option value="github">GitHub</option>
+      <option value="discord">Discord</option>
+      <option value="support">Support</option>
+      <option value="email">Email</option>
+      <option value="twitter">Twitter</option>
+    </select>
+
+    <label>Message</label>
+    <textarea id="message"></textarea>
+
+    <button>Submit</button>
+  </form>
+
+  <div id="ok" class="ok"></div>
+  <div id="err" class="err"></div>
+
+  <p><a href="/dashboard">View dashboard</a></p>
+
+<script>
+document.getElementById("f").onsubmit = async (e) => {
+  e.preventDefault();
+  const res = await fetch("/feedback", {
+    method:"POST",
+    headers:{ "Content-Type":"application/json" },
+    body: JSON.stringify({
+      source: source.value,
+      message: message.value
+    })
+  });
+  const text = await res.text();
+  if (res.ok) {
+    ok.textContent = "Saved ✅";
+    ok.style.display = "block";
+    err.style.display = "none";
+    message.value = "";
+  } else {
+    err.textContent = text;
+    err.style.display = "block";
+    ok.style.display = "none";
+  }
+};
+</script>
+</body>
+</html>`);
+    }
+
+    // 2) POST /feedback
+    if (url.pathname === "/feedback" && request.method === "POST") {
+      const body = await request.json();
+      const source = String(body?.source || "").toLowerCase();
+      const message = String(body?.message || "");
+
+      if (!ALLOWED_SOURCES.has(source) || !message) {
+        return json({ error: "invalid input" }, 400);
+      }
+
+      const analysis = normalizeAnalysis(await analyzeFeedbackWithAI(env, message));
+
+      await env.feedback.prepare(
+        "INSERT INTO feedback (source,message,created_at,sentiment,themes,urgency) VALUES (?, ?, datetime('now'), ?, ?, ?)"
+      ).bind(
+        source,
+        message,
+        analysis.sentiment,
+        JSON.stringify(analysis.themes),
+        analysis.urgency
+      ).run();
+
+      return json({ ok:true });
+    }
+
+    // 3) Dashboard
+    if (url.pathname === "/dashboard") {
+      const recent = await env.feedback.prepare(
+        "SELECT * FROM feedback ORDER BY id DESC LIMIT 25"
+      ).all();
+
+      const counts = await env.feedback.prepare(
+        "SELECT source, COUNT(*) c FROM feedback GROUP BY source"
+      ).all();
+
+      const recentData = recent.results || [];
+      const topThemes = getTopThemes(recentData);
+
+      return html(`<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<title>Dashboard</title>
+<style>
+body { font-family: system-ui; max-width: 1000px; margin: 40px auto; }
+.top { display:flex; gap:24px; }
+.card { border:1px solid #ddd; padding:12px; border-radius:8px; flex:1; }
+.tag { border:1px solid #ddd; padding:2px 8px; border-radius:999px; font-size:12px; margin-right:4px; }
+table { width:100%; border-collapse:collapse; margin-top:24px; }
+td, th { border-bottom:1px solid #ddd; padding:8px; }
+</style>
+</head>
+<body>
+<h1>Dashboard</h1>
+
+<div class="top">
+  <div class="card">
+    <h3>Counts by source</h3>
+    <ul>
+      ${(counts.results||[]).map(r=>`<li><b>${r.source}</b>: ${r.c}</li>`).join("")}
+    </ul>
+  </div>
+
+  <div class="card">
+    <h3>Hot topics (recent)</h3>
+    <ul>
+      ${topThemes.map(([t,c])=>`<li><b>${t}</b>: ${c}</li>`).join("")}
+    </ul>
+  </div>
+</div>
+
+<table>
+<thead>
+<tr>
+<th>ID</th><th>Source</th><th>Message</th><th>Sentiment</th><th>Themes</th><th>Urgency</th>
+</tr>
+</thead>
+<tbody>
+${recentData.map(r=>`
+<tr>
+<td>${r.id}</td>
+<td>${r.source}</td>
+<td>${escapeHtml(r.message)}</td>
+<td>${r.sentiment}</td>
+<td>${renderThemes(r.themes)}</td>
+<td>${r.urgency}</td>
+</tr>
+`).join("")}
+</tbody>
+</table>
+
+</body>
+</html>`);
+    }
+
+    // 4) Backfill
+    if (url.pathname === "/backfill" && request.method === "POST") {
+      if (url.searchParams.get("token") !== env.BACKFILL_TOKEN) return json({ error:"unauthorized" },401);
+
+      const rows = await env.feedback.prepare(
+        "SELECT id, message FROM feedback WHERE sentiment IS NULL"
+      ).all();
+
+      for (const r of rows.results || []) {
+        const a = normalizeAnalysis(await analyzeFeedbackWithAI(env, r.message));
+        await env.feedback.prepare(
+          "UPDATE feedback SET sentiment=?, themes=?, urgency=? WHERE id=?"
+        ).bind(a.sentiment, JSON.stringify(a.themes), a.urgency, r.id).run();
+      }
+
+      return json({ updated: rows.results.length });
+    }
+
+    // 5) Seed
+    if (url.pathname === "/seed" && request.method === "POST") {
+      if (url.searchParams.get("token") !== env.BACKFILL_TOKEN) return json({ error:"unauthorized" },401);
+
+      const themes = ["onboarding","errors","docs","performance","billing","ui"];
+      for (let i=0;i<100;i++) {
+        const t = themes[Math.floor(Math.random()*themes.length)];
+        await env.feedback.prepare(
+          "INSERT INTO feedback (source,message,created_at,sentiment,themes,urgency) VALUES ('github',?,datetime('now'),'neutral',?,3)"
+        ).bind(`Issue with ${t}`, JSON.stringify([t])).run();
+      }
+      return json({ seeded:100 });
+    }
+
+    return new Response("Not found", { status:404 });
+  }
+};
+
+// helpers
+function escapeHtml(s){return String(s).replaceAll("&","&amp;").replaceAll("<","&lt;");}
+function renderThemes(t){try{return JSON.parse(t||"[]").map(x=>`<span class="tag">${x}</span>`).join(" ");}catch{return""}}
+function getTopThemes(rows){
+  const m=new Map();
+  for(const r of rows){
+    try{for(const t of JSON.parse(r.themes||"[]"))m.set(t,(m.get(t)||0)+1);}catch{}
+  }
+  return [...m.entries()].sort((a,b)=>b[1]-a[1]).slice(0,8);
+}
+function normalizeAnalysis(a){
+  return {
+    sentiment:["positive","neutral","negative"].includes(a?.sentiment)?a.sentiment:"neutral",
+    themes:Array.isArray(a?.themes)?a.themes.slice(0,5):[],
+    urgency:Math.min(5,Math.max(1,Number(a?.urgency)||3))
+  };
+}
+async function analyzeFeedbackWithAI(env,message){
+  const r=await env.AI.run("@cf/meta/llama-3.1-8b-instruct",{messages:[
+    {role:"system",content:'Return ONLY JSON: {"sentiment":"positive|neutral|negative","themes":["tag"],"urgency":1-5}'},
+    {role:"user",content:message}
+  ]});
+  return typeof r==="object"?r:JSON.parse(r.match(/\{[\s\S]*\}/)[0]);
+}
